@@ -1,72 +1,318 @@
-import streamlit as st
+from pathlib import Path
+
 import pandas as pd
 import plotly.express as px
+import streamlit as st
 
-st.set_page_config(page_title="Sahulat Dashboard", page_icon="🏠", layout="wide")
+st.set_page_config(
+    page_title="Sahulat | Operations",
+    page_icon=":material/space_dashboard:",
+    layout="wide",
+)
 
-# ---------- load data (with error handling) ----------
+DATA_DIR = Path(__file__).resolve().parent
+STATUS_LABELS = {
+    "completed": "Completed",
+    "pending": "Pending",
+    "in progress": "In progress",
+    "cancelled": "Cancelled",
+    "no-show": "No-show",
+}
+COLORS = ["#087E75", "#58A99B", "#F2B66D", "#E37C68", "#7386A8", "#A7B8A8"]
+
+
+def polish_chart(chart, **layout):
+    style = {
+        "template": "plotly_white",
+        "paper_bgcolor": "rgba(0,0,0,0)",
+        "plot_bgcolor": "rgba(0,0,0,0)",
+        "font": dict(family="Arial, sans-serif", color="#42514D", size=12),
+        "margin": dict(l=10, r=12, t=10, b=10),
+    }
+    style.update(layout)
+    chart.update_layout(**style)
+    chart.update_xaxes(showgrid=False, zeroline=False)
+    chart.update_yaxes(showgrid=False, zeroline=False)
+    return chart
+
+
+def find_csv(*names):
+    for name in names:
+        path = DATA_DIR / name
+        if path.exists():
+            return path
+    raise FileNotFoundError(f"Could not find any of: {', '.join(names)}")
+
+
 @st.cache_data
 def load_data():
-    bookings = pd.read_csv("bookings_cleaned.csv")
-    customers = pd.read_csv("customers_cleaned.csv")
-    payments = pd.read_csv("payments_cleaned.csv")
-    bookings["booked_at"] = pd.to_datetime(bookings["booked_at"], errors="coerce")
-    customers["signup_date"] = pd.to_datetime(customers["signup_date"], errors="coerce")
-    payments["paid_at"] = pd.to_datetime(payments["paid_at"], errors="coerce")
+    bookings = pd.read_csv(find_csv("bookings_cleaned.csv"))
+    customers = pd.read_csv(find_csv("customers_cleaned.csv", "customers_cleaned (1).csv"))
+    payments = pd.read_csv(find_csv("payments_cleaned.csv"))
+
+    for frame, column in (
+        (bookings, "booked_at"),
+        (bookings, "scheduled_for"),
+        (customers, "signup_date"),
+        (payments, "paid_at"),
+    ):
+        frame[column] = pd.to_datetime(frame[column], errors="coerce")
+
+    bookings["status"] = (
+        bookings["status"].astype("string").str.strip().str.lower().map(STATUS_LABELS).fillna("Other")
+    )
+    bookings["area"] = bookings["area"].astype("string").str.strip()
     return bookings, customers, payments
+
 
 try:
     bookings, customers, payments = load_data()
-except FileNotFoundError:
-    st.error("CSV files not found. Keep the three *_cleaned.csv files in the same folder as app.py")
+except (FileNotFoundError, pd.errors.ParserError) as exc:
+    st.error(f"Could not load the cleaned CSV files: {exc}", icon=":material/error:")
     st.stop()
 
-# ---------- header ----------
-st.title("🏠 Sahulat Dashboard")
-st.caption("Bookings, customers and payments (cleaned data)")
+st.title("Sahulat operations", icon=":material/space_dashboard:")
+st.caption("A clear view of bookings, customers and payments across Karachi.")
 
-# ---------- sidebar filters ----------
-st.sidebar.header("Filters")
-areas = sorted(bookings["area"].dropna().unique())
-statuses = sorted(bookings["status"].dropna().unique())
+with st.sidebar:
+    st.header("Filters", icon=":material/filter_list:")
+    areas = sorted(bookings["area"].dropna().unique().tolist())
+    statuses = sorted(bookings["status"].dropna().unique().tolist())
+    channels = sorted(bookings["channel"].dropna().unique().tolist())
+    chosen_areas = st.multiselect("Area", areas, default=areas)
+    chosen_statuses = st.multiselect("Booking status", statuses, default=statuses)
+    chosen_channels = st.multiselect("Booking channel", channels, default=channels)
 
-chosen_areas = st.sidebar.multiselect("Area", areas, default=areas)
-chosen_status = st.sidebar.multiselect("Status", statuses, default=statuses)
+    valid_dates = bookings["booked_at"].dropna()
+    if valid_dates.empty:
+        st.error("No valid booking dates were found in bookings_cleaned.csv.")
+        st.stop()
 
-min_d, max_d = bookings["booked_at"].min().date(), bookings["booked_at"].max().date()
-date_range = st.sidebar.date_input("Booking date range", (min_d, max_d), min_value=min_d, max_value=max_d)
+    min_date, max_date = valid_dates.min().date(), valid_dates.max().date()
+    date_range = st.date_input(
+        "Booking date range",
+        value=(min_date, max_date),
+        min_value=min_date,
+        max_value=max_date,
+    )
+    st.caption("Filters apply to the overview and booking related payments.")
 
-f = bookings[bookings["area"].isin(chosen_areas) & bookings["status"].isin(chosen_status)]
-if len(date_range) == 2:
-    f = f[(f["booked_at"].dt.date >= date_range[0]) & (f["booked_at"].dt.date <= date_range[1])]
+if isinstance(date_range, (tuple, list)):
+    start_date = date_range[0] if len(date_range) > 0 else None
+    end_date = date_range[1] if len(date_range) > 1 else None
+else:
+    start_date = end_date = date_range
 
-if f.empty:
-    st.warning("No bookings match these filters. Please change the filters.")
+filtered = bookings[
+    bookings["area"].isin(chosen_areas)
+    & bookings["status"].isin(chosen_statuses)
+    & bookings["channel"].isin(chosen_channels)
+].copy()
+if start_date is not None:
+    filtered = filtered[filtered["booked_at"].dt.date >= start_date]
+if end_date is not None:
+    filtered = filtered[filtered["booked_at"].dt.date <= end_date]
+
+filtered_ids = filtered["booking_id"]
+filtered_payments = payments[payments["booking_id"].isin(filtered_ids)].copy()
+filtered_customers = customers[customers["customer_id"].isin(filtered["customer_id"].unique())].copy()
+
+if filtered.empty:
+    st.warning("No bookings match these filters. Try a wider date range or different selections.", icon=":material/info:")
     st.stop()
 
-f_pay = payments[payments["booking_id"].isin(f["booking_id"])]
+completed_count = int(filtered["status"].eq("Completed").sum())
+completion_rate = completed_count / len(filtered) * 100
+total_paid = int(filtered_payments["amount_pkr"].sum())
+average_quote = filtered["quoted_price_pkr"].mean()
 
-# ---------- KPI cards ----------
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("📅 Bookings", f"{len(f):,}")
-k2.metric("👥 Customers", f"{len(customers):,}")
-k3.metric("💰 Total payments (PKR)", f"{int(f_pay['amount_pkr'].sum()):,}")
-k4.metric("🏷️ Avg quoted price (PKR)", f"{int(f['quoted_price_pkr'].mean()):,}")
+with st.container(horizontal=True):
+    st.metric("Bookings", f"{len(filtered):,}", border=True)
+    st.metric("Completion rate", f"{completion_rate:.1f}%", border=True)
+    st.metric("Payments collected", f"PKR {total_paid:,.0f}", border=True)
+    st.metric("Average quoted price", f"PKR {average_quote:,.0f}", border=True)
 
-st.divider()
+overview, booking_tab, customer_tab, payment_tab = st.tabs(
+    ["Overview", "Bookings", "Customers", "Payments"],
+    default="Overview",
+)
 
-# ---------- tabs ----------
-tab1, tab2, tab3 = st.tabs(["📅 Bookings", "👥 Customers", "💳 Payments"])
+with overview:
+    st.subheader("Booking activity")
+    if start_date is not None and end_date is not None:
+        period_label = f"{start_date:%b %d, %Y} – {end_date:%b %d, %Y}"
+    elif start_date is not None:
+        period_label = f"From {start_date:%b %d, %Y}"
+    elif end_date is not None:
+        period_label = f"Through {end_date:%b %d, %Y}"
+    else:
+        period_label = "All booking dates"
+    st.caption(period_label)
 
-with tab1:
-    a, b = st.columns(2)
-    area_counts = f["area"].value_counts().reset_index()
-    area_counts.columns = ["area", "bookings"]
-    a.plotly_chart(px.bar(area_counts, x="area", y="bookings", color="bookings",
-                          title="Bookings per area"), use_container_width=True)
+    monthly = filtered.dropna(subset=["booked_at"]).copy()
+    monthly["month"] = monthly["booked_at"].dt.to_period("M").dt.to_timestamp()
+    monthly_counts = monthly.groupby("month", as_index=False).size().rename(columns={"size": "Bookings"})
 
-    status_counts = f["status"].value_counts().reset_index()
-    status_counts.columns = ["status", "bookings"]
-    b.plotly_chart(px.pie(status_counts, names="status", values="bookings", hole=0.4,
-                          title="Bookings by status"), use_container_width=True)
+    status_counts = filtered["status"].value_counts().rename_axis("Status").reset_index(name="Bookings")
+    chart_col, status_col = st.columns([1.55, 1])
+    with chart_col:
+        with st.container(border=True):
+            st.markdown("**Monthly bookings**")
+            if monthly_counts.empty:
+                st.info("No dated bookings in this selection.")
+            else:
+                trend = px.area(
+                    monthly_counts,
+                    x="month",
+                    y="Bookings",
+                    markers=True,
+                    color_discrete_sequence=[COLORS[0]],
+                )
+                polish_chart(
+                    trend,
+                    margin=dict(l=4, r=8, t=8, b=4),
+                    xaxis_title=None,
+                    yaxis_title="Bookings",
+                    hovermode="x unified",
+                )
+                trend.update_traces(line=dict(width=3), fill="tozeroy", fillcolor="rgba(8,126,117,0.12)")
+                st.plotly_chart(trend, width="stretch", config={"displayModeBar": False}, alt="Monthly booking volume over the selected date range")
+    with status_col:
+        with st.container(border=True):
+            st.markdown("**Booking status**")
+            status_chart = px.pie(
+                status_counts,
+                names="Status",
+                values="Bookings",
+                hole=0.66,
+                color_discrete_sequence=COLORS,
+            )
+            polish_chart(
+                status_chart,
+                margin=dict(l=4, r=4, t=8, b=4),
+                legend_title=None,
+            )
+            status_chart.update_traces(textposition="inside", textinfo="percent")
+            st.plotly_chart(status_chart, width="stretch", config={"displayModeBar": False}, alt="Share of bookings by status")
 
+    lower_left, lower_middle, lower_right = st.columns([1, 1, 1])
+    with lower_left:
+        with st.container(border=True):
+            st.markdown("**Busiest areas**")
+            area_counts = filtered["area"].value_counts().head(8).rename_axis("Area").reset_index(name="Bookings")
+            area_chart = px.bar(
+                area_counts.sort_values("Bookings"),
+                x="Bookings",
+                y="Area",
+                orientation="h",
+                color_discrete_sequence=[COLORS[0]],
+            )
+            polish_chart(
+                area_chart,
+                margin=dict(l=6, r=8, t=8, b=8),
+                xaxis_title=None,
+                yaxis_title=None,
+                showlegend=False,
+            )
+            st.plotly_chart(area_chart, width="stretch", config={"displayModeBar": False}, alt="Eight areas with the most bookings")
+    with lower_middle:
+        with st.container(border=True):
+            st.markdown("**Monthly payments**")
+            paid = filtered_payments.dropna(subset=["paid_at"]).copy()
+            if paid.empty:
+                st.info("No dated payments are linked to these bookings.")
+            else:
+                paid["month"] = paid["paid_at"].dt.to_period("M").dt.to_timestamp()
+                monthly_paid = paid.groupby("month", as_index=False)["amount_pkr"].sum()
+                payment_trend = px.line(
+                    monthly_paid,
+                    x="month",
+                    y="amount_pkr",
+                    markers=True,
+                    color_discrete_sequence=[COLORS[1]],
+                )
+                polish_chart(
+                    payment_trend,
+                    margin=dict(l=4, r=8, t=8, b=8),
+                    xaxis_title=None,
+                    yaxis_title="PKR collected",
+                    hovermode="x unified",
+                )
+                payment_trend.update_yaxes(tickformat=",.0f")
+                st.plotly_chart(payment_trend, width="stretch", config={"displayModeBar": False}, alt="Monthly payments collected for the selected bookings")
+    with lower_right:
+        with st.container(border=True):
+            st.markdown("**Payments by method**")
+            if filtered_payments.empty:
+                st.info("No payments are linked to the selected bookings.")
+            else:
+                method_totals = filtered_payments.groupby("method", as_index=False)["amount_pkr"].sum().sort_values("amount_pkr", ascending=True)
+                method_chart = px.bar(
+                    method_totals,
+                    x="amount_pkr",
+                    y="method",
+                    orientation="h",
+                    color_discrete_sequence=[COLORS[1]],
+                )
+                polish_chart(
+                    method_chart,
+                    margin=dict(l=4, r=8, t=8, b=8),
+                    xaxis_title="Amount (PKR)",
+                    yaxis_title=None,
+                    showlegend=False,
+                )
+                method_chart.update_xaxes(tickformat=",.0f")
+                st.plotly_chart(method_chart, width="stretch", config={"displayModeBar": False}, alt="Payment amount collected by payment method")
+
+    with st.container(border=True):
+        st.markdown("**Latest bookings**")
+        recent = filtered.sort_values("booked_at", ascending=False).head(8)
+        st.dataframe(
+            recent[["booking_id", "booked_at", "area", "status", "quoted_price_pkr", "channel"]],
+            column_config={
+                "booking_id": st.column_config.TextColumn("Booking ID"),
+                "booked_at": st.column_config.DatetimeColumn("Booked at", format="MMM D, YYYY · h:mm a"),
+                "area": st.column_config.TextColumn("Area"),
+                "status": st.column_config.TextColumn("Status"),
+                "quoted_price_pkr": st.column_config.NumberColumn("Quoted price", format="PKR %,.0f"),
+                "channel": st.column_config.TextColumn("Channel"),
+            },
+            hide_index=True,
+            alt="Eight most recent bookings matching the selected filters",
+        )
+
+with booking_tab:
+    st.subheader("Bookings")
+    st.caption(f"Showing {len(filtered):,} bookings for the current filters.")
+    st.download_button(
+        "Download bookings CSV",
+        data=filtered.to_csv(index=False).encode("utf-8"),
+        file_name="sahulat_bookings.csv",
+        mime="text/csv",
+        icon=":material/download:",
+    )
+    st.dataframe(filtered, hide_index=True, width="stretch", alt="Bookings matching the selected filters")
+
+with customer_tab:
+    st.subheader("Customers")
+    st.caption(f"{len(filtered_customers):,} customers linked to the filtered bookings.")
+    st.download_button(
+        "Download customers CSV",
+        data=filtered_customers.to_csv(index=False).encode("utf-8"),
+        file_name="sahulat_customers.csv",
+        mime="text/csv",
+        icon=":material/download:",
+    )
+    st.dataframe(filtered_customers, hide_index=True, width="stretch", alt="Customers linked to the selected bookings")
+
+with payment_tab:
+    st.subheader("Payments")
+    st.caption(f"{len(filtered_payments):,} payments linked to the filtered bookings · PKR {total_paid:,.0f} collected.")
+    st.download_button(
+        "Download payments CSV",
+        data=filtered_payments.to_csv(index=False).encode("utf-8"),
+        file_name="sahulat_payments.csv",
+        mime="text/csv",
+        icon=":material/download:",
+    )
+    st.dataframe(filtered_payments, hide_index=True, width="stretch", alt="Payments linked to the selected bookings")
